@@ -1,0 +1,5 @@
+name = "day01"
+
+[[lean_exe]]
+name = "day01"
+root = "Main"
