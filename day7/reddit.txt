@@ -1,0 +1,9 @@
+A is at 0,0
+A is between A1 and A2
+AX is between A1 and A2
+A3 is between AX and A4
+A3 is between AY and A4
+AY is between B and M
+B is 10,-10 from C
+M is -20,+4 from N
+X is between C and N

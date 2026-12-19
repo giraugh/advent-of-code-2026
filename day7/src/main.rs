@@ -1,13 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt::Debug,
     io::{Read, stdin},
-    iter::empty,
     ops::{self},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Loc {
     x: isize,
     y: isize,
@@ -68,11 +67,23 @@ impl Loc {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LocInstr {
     At(Loc),
-    From { delta: Loc, from: String },
-    Between { a: String, b: String },
+    From {
+        delta: Loc,
+        from: String,
+    },
+    // Exactly in the middle of a and b
+    Between {
+        a: String,
+        b: String,
+    },
+    /// Inverse of between, find an edge from the middle and the other edge
+    IBetween {
+        middle: String,
+        other: String,
+    },
 }
 
 impl LocInstr {
@@ -103,64 +114,290 @@ impl LocInstr {
 
 #[derive(Debug, Clone)]
 struct InstrSet {
-    /// All productions, tagged with the relevant production
-    /// i.e LOCATION produced by RECIPE
-    /// location is non-unique
-    /// @warning append-only so indices dont break
-    productions: Vec<(String, LocInstr)>,
+    /// Hashmap from location to how to produce that location
+    productions: HashMap<String, Vec<LocInstr>>,
 
-    /// Index for locations
-    /// maps a location name to a list of relevant production indices
-    /// that *use* that location (not that result in it, i.e not the key)
-    index: HashMap<String, Vec<usize>>,
-
-    /// Known locations
+    /// Known locations memoize cache
     locations: HashMap<String, Loc>,
 
-    /// History when recursing (for cycle prevention)
+    /// a history of nodes so we can
     history: Vec<String>,
 }
 
 impl InstrSet {
+    fn parse(input: &str) -> Result<Self, String> {
+        let productions = input
+            .trim()
+            .lines()
+            .map(|l| {
+                let (name, rest) = l.split_once(" ").ok_or("Missing whitespace delim")?;
+                Ok((name.to_owned(), LocInstr::parse(rest)?))
+            })
+            .collect::<Result<Vec<(String, LocInstr)>, String>>()?;
+        Ok(Self::new(productions))
+    }
+
     fn new(ps: Vec<(String, LocInstr)>) -> Self {
-        let mut productions = Vec::new();
-        let mut index = HashMap::<String, Vec<usize>>::new();
+        let mut productions = HashMap::<String, Vec<LocInstr>>::new();
         let mut locations = HashMap::new();
         for (k, p) in ps {
             match p.clone() {
                 LocInstr::At(loc) => {
                     locations.insert(k, loc);
                 }
-                LocInstr::From { from: f, .. } => {
-                    productions.push((k.clone(), p));
-                    index
-                        .entry(f.clone())
-                        .or_default()
-                        .push(productions.len() - 1);
-                }
-                LocInstr::Between { a, b } => {
-                    productions.push((k.clone(), p));
-                    index
-                        .entry(a.clone())
-                        .or_default()
-                        .push(productions.len() - 1);
-                    index
-                        .entry(b.clone())
-                        .or_default()
-                        .push(productions.len() - 1);
+                _ => {
+                    productions.entry(k.clone()).or_default().push(p);
                 }
             };
         }
 
         Self {
-            index,
             locations,
             productions,
             history: Vec::new(),
         }
     }
 
+    /// Go and replace all instances of A with B
+    /// and remove any production rules for A
+    fn replace(&mut self, from: &str, to: &str) {
+        // Do the replace the other way if the location has special meaning
+        if from == "X" || from == "SHOVEL" {
+            return self.replace(to, from);
+        }
+
+        for ps in self.productions.values_mut() {
+            *ps = ps
+                .clone()
+                .into_iter()
+                .map(|p| match p {
+                    ref ins @ LocInstr::At(_) => ins.clone(),
+                    ref ins @ LocInstr::From { delta, from: ref f } => {
+                        if f == from {
+                            LocInstr::From {
+                                delta,
+                                from: to.into(),
+                            }
+                        } else {
+                            ins.clone()
+                        }
+                    }
+                    ref ins @ LocInstr::Between { ref a, ref b } => {
+                        if a == from {
+                            LocInstr::Between {
+                                a: to.into(),
+                                b: b.into(),
+                            }
+                        } else if b == from {
+                            LocInstr::Between {
+                                a: a.into(),
+                                b: to.into(),
+                            }
+                        } else {
+                            ins.clone()
+                        }
+                    }
+                    ref ins @ LocInstr::IBetween {
+                        ref middle,
+                        ref other,
+                    } => {
+                        if middle == from {
+                            LocInstr::IBetween {
+                                middle: to.into(),
+                                other: other.into(),
+                            }
+                        } else if other == from {
+                            LocInstr::IBetween {
+                                middle: middle.into(),
+                                other: to.into(),
+                            }
+                        } else {
+                            ins.clone()
+                        }
+                    }
+                })
+                .collect();
+        }
+
+        // and remove that entry entirely
+        self.productions.remove(from);
+    }
+
+    fn add_production(&mut self, k: &str, p: LocInstr) {
+        if let LocInstr::At(loc) = p {
+            self.locations.insert(k.to_owned(), loc);
+        } else {
+            self.productions.entry(k.to_owned()).or_default().push(p);
+        }
+    }
+
+    /// Adjust the productions to add more entries / do rewrites
+    /// in particular:
+    ///  1. P+o = A -> P = A-o
+    ///  2. Between(A, P, B) -> A=P+(P-B), B=P+(P-A)
+    fn add_symm(&mut self) {
+        // case 1
+        for (k, ps) in self.productions.clone().iter() {
+            for p in ps {
+                if let LocInstr::From { delta, from } = p {
+                    self.add_production(
+                        from,
+                        LocInstr::From {
+                            from: k.clone(),
+                            delta: delta.invert(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // case 2
+        for (k, ps) in self.productions.clone().iter() {
+            for p in ps {
+                if let LocInstr::Between { a, b } = p {
+                    self.add_production(
+                        b,
+                        LocInstr::IBetween {
+                            middle: k.into(),
+                            other: a.into(),
+                        },
+                    );
+                    self.add_production(
+                        a,
+                        LocInstr::IBetween {
+                            middle: k.into(),
+                            other: b.into(),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 5.
+        // consider each pair of between productions
+        let between_prods = self
+            .production_entries()
+            .filter(|(_, p)| matches!(p, LocInstr::Between { .. }))
+            .collect::<Vec<_>>();
+        for i in 0..between_prods.len() {
+            for j in i + 1..between_prods.len() {
+                let (
+                    (k1, LocInstr::Between { a: a1, b: b1 }),
+                    (k2, LocInstr::Between { a: a2, b: b2 }),
+                ) = (&between_prods[i], &between_prods[j])
+                else {
+                    unreachable!();
+                };
+
+                // case 5: the bounds are all different but seperated by the same delta
+                // for this, we need to know if there is a "From" rule for the bounds
+                // at this point, we have changed the from productions so that they are symmetrical
+                // so we can just check one side
+                if a1 != a2 && b1 != b2 && a1 != b1 && a2 != b2 && k1 != k2 {
+                    let from_a1 = self.production_entries().find_map(|(k, p)| {
+                        if let LocInstr::From { delta, from } = p {
+                            if from == *a1 && k == *a2 {
+                                Some(delta)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    let from_b1 = self.production_entries().find_map(|(k, p)| {
+                        if let LocInstr::From { delta, from } = p {
+                            if from == *b1 && k == *b2 {
+                                Some(delta)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let (Some(from_a1), Some(from_b1)) = (from_a1, from_b1)
+                        && from_a1 == from_b1
+                    {
+                        // then, k1 and k2 use this same offset
+                        self.add_production(
+                            k2,
+                            LocInstr::From {
+                                delta: from_a1,
+                                from: k1.into(),
+                            },
+                        );
+                        self.add_production(
+                            k1,
+                            LocInstr::From {
+                                delta: from_a1.invert(), // I THINK?
+                                from: k2.into(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    ///  3. Between(A1, P1, B1) ^ Between(A1, P2, B1) -> P1 = P2
+    ///  4. Between(A1, P1, B1) ^ Between(A2, P1, B1) -> A1 = A2
+    ///  5. Between(A1, P1, B1) ^ Between(A2, P2, B2) ^ (A2=A1+o) ^ (B2=B1+o) -> P1 = P2 + o
+    fn rewrite(&mut self) {
+        // consider each pair of between productions
+        let between_prods = self
+            .production_entries()
+            .filter(|(_, p)| matches!(p, LocInstr::Between { .. }))
+            .collect::<Vec<_>>();
+        for i in 0..between_prods.len() {
+            for j in i + 1..between_prods.len() {
+                let (
+                    (k1, LocInstr::Between { a: a1, b: b1 }),
+                    (k2, LocInstr::Between { a: a2, b: b2 }),
+                ) = (&between_prods[i], &between_prods[j])
+                else {
+                    unreachable!();
+                };
+
+                // case 3: the bounds are the same
+                if a1 == a2 && b1 == b2 && k1 != k2 {
+                    // then k1 is k2
+                    self.replace(k1, k2);
+                    break;
+                }
+
+                // case 4: all but one sides bound are the same
+                if a1 != a2 && b1 == b2 && k1 == k2 {
+                    self.replace(a1, a2);
+                    break;
+                }
+                if b1 != b2 && a1 == a2 && k1 == k2 {
+                    self.replace(b1, b2);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn dedupe(&mut self) {
+        for ps in self.productions.values_mut() {
+            *ps = ps
+                .clone()
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        }
+    }
+
+    fn production_entries(&self) -> impl Iterator<Item = (String, LocInstr)> {
+        self.productions
+            .iter()
+            .flat_map(|(k, ps)| ps.iter().map(move |p| (k.to_owned(), p.clone())))
+    }
+
     fn resolve(&mut self, location: &str) -> Option<Loc> {
+        eprintln!("{}check for {location}", " ".repeat(self.history.len()));
         // Do we already know it?
         let known = self.loc_of(location);
         if known.is_some() {
@@ -192,7 +429,14 @@ impl InstrSet {
     /// Attempt to resolve backwards from the target location
     fn resolve_(&mut self, location: &str) -> Option<Loc> {
         // then, is it the left hand of a production that we know all the "ingredients" for?
-        let prods_for = self.productions_for(location.into()).collect::<Vec<_>>();
+        let mut prods_for = self.productions.get(location)?.clone();
+        prods_for.sort_unstable_by_key(|p| {
+            if matches!(p, LocInstr::From { .. }) {
+                0
+            } else {
+                1
+            }
+        });
         let produced = prods_for.iter().find_map(|p| match p {
             LocInstr::At(_) => unreachable!(),
             LocInstr::From { delta, from } => self.resolve(from).map(|from| from + *delta),
@@ -203,33 +447,11 @@ impl InstrSet {
                     None
                 }
             }
-        });
-        if produced.is_some() {
-            return produced;
-        }
-
-        // Otherwise we'd have to do something tricky...
-        // pull in productions which use the target location and re-frame them to see if possible
-        let prods_using = self.productions_using(location).collect::<Vec<_>>();
-        let produced = prods_using.iter().find_map(|(k, p)| {
-            // for all of these, we can proceed only if we know `k`
-            let k_loc = self.resolve(k)?;
-            match p {
-                LocInstr::At(_) => unreachable!(),
-                LocInstr::From { delta, from } => {
-                    assert_eq!(from, location);
-                    // we can invert this so that we find `from` by moving `-delta` from `k` instead
-                    Some(delta.invert() + k_loc)
-                }
-                LocInstr::Between { a, b } => {
-                    // so we will know one of a or b and the other will be the one we care about
-                    let need_to_know = if location == a { b } else { a };
-                    self.resolve(need_to_know).map(|known_loc| {
-                        // so k_loc is between known_loc and our target_loc
-                        // so therefore the distance to k_loc from known_loc is the same as to our target_loc from k_loc
-                        let to_known = k_loc - known_loc;
-                        k_loc + to_known.invert()
-                    })
+            LocInstr::IBetween { middle, other } => {
+                if let (Some(middle), Some(other)) = (self.resolve(middle), self.resolve(other)) {
+                    Some(middle - (other - middle))
+                } else {
+                    None
                 }
             }
         });
@@ -243,38 +465,6 @@ impl InstrSet {
     fn loc_of(&self, location: &str) -> Option<Loc> {
         self.locations.get(location).cloned()
     }
-
-    /// innefficient but not hard to improve if it works in practice
-    fn productions_for(&self, location: String) -> impl Iterator<Item = LocInstr> {
-        self.productions
-            .iter()
-            .filter(move |&(k, _)| k == &location)
-            .map(|(_, p)| p)
-            .cloned()
-    }
-
-    fn productions_using(
-        &self,
-        location: &str,
-    ) -> Box<dyn Iterator<Item = (String, LocInstr)> + '_> {
-        let Some(indices) = self.index.get(location) else {
-            return Box::new(empty());
-        };
-
-        Box::new(indices.iter().map(|i| self.productions[*i].clone()))
-    }
-
-    fn parse(input: &str) -> Result<Self, String> {
-        let productions = input
-            .trim()
-            .lines()
-            .map(|l| {
-                let (name, rest) = l.split_once(" ").ok_or("Missing whitespace delim")?;
-                Ok((name.to_owned(), LocInstr::parse(rest)?))
-            })
-            .collect::<Result<Vec<(String, LocInstr)>, String>>()?;
-        Ok(Self::new(productions))
-    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -285,10 +475,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut instrs = InstrSet::parse(&s)?;
 
     // Find the shovel
-    let shovel_loc = instrs.resolve("SHOVEL");
-    println!("P1={:?}", shovel_loc.expect("Could not find shovel"));
+    // let shovel_loc = instrs.resolve("SHOVEL");
+    // println!("P1={:?}", shovel_loc.expect("Could not find shovel"));
 
-    // Then hard mode, find X
+    // then do some rule rewriting to make use of symmetries
+    instrs.add_symm();
+    instrs.dedupe();
+    loop {
+        let a = instrs.productions.len();
+        instrs.rewrite();
+        let b = instrs.productions.len();
+        if a == b {
+            break;
+        }
+    }
+    instrs.add_symm();
+    instrs.dedupe();
+    dbg!(&instrs.productions);
+
+    // Then try to find X
     let x_loc = instrs.resolve("X");
     println!("P2={:?}", x_loc.expect("Could not find X"));
 
